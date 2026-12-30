@@ -1,0 +1,22 @@
+{
+  "name": "crewline",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c green,cyan \"npm run dev -w api\" \"npm run dev -w web\"",
+    "dev:api": "npm run dev -w api",
+    "dev:web": "npm run dev -w web",
+    "build": "npm run build -w @crewline/shared && npm run build -w api && npm run build -w web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test -w api",
+    "db:generate": "npm run db:generate -w api",
+    "postinstall": "npm run build -w @crewline/shared"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "typescript": "~5.7.2"
+  }
+}
