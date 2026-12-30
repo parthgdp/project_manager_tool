@@ -12,6 +12,8 @@ const envSchema = z.object({
   API_URL: z.string().url().default("http://localhost:3001"),
   /** Public URL of the web app (CORS + trusted origin). */
   WEB_URL: z.string().url().default("http://localhost:5173"),
+  /** dns = real TXT-record check. auto = any domain verifies instantly (local dev only). */
+  DOMAIN_VERIFY_MODE: z.enum(["dns", "auto"]).default("dns"),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -24,6 +26,9 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
   }
   if (parsed.data.NODE_ENV === "production" && !parsed.data.DATABASE_URL) {
     throw new Error("DATABASE_URL is required in production");
+  }
+  if (parsed.data.NODE_ENV === "production" && parsed.data.DOMAIN_VERIFY_MODE !== "dns") {
+    throw new Error("DOMAIN_VERIFY_MODE must be dns in production");
   }
   return parsed.data;
 }

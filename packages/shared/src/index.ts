@@ -1,13 +1,27 @@
 import { z } from "zod";
 
-// ---- Roles & plans -------------------------------------------------------
+// ---- Roles ---------------------------------------------------------------
+// Every user belongs to exactly one organization. There is no external guest role.
 
-export const roles = ["owner", "admin", "member", "guest"] as const;
-export const roleSchema = z.enum(roles);
-export type Role = z.infer<typeof roleSchema>;
+/** Organization-level roles. Viewers are read-only and free. */
+export const orgRoles = ["admin", "member", "viewer"] as const;
+export const orgRoleSchema = z.enum(orgRoles);
+export type OrgRole = z.infer<typeof orgRoleSchema>;
 
-/** Roles that count toward a plan's member cap. Guests are always free. */
-export const billableRoles: readonly Role[] = ["owner", "admin", "member"];
+/** Roles that use a paid seat. Viewers are always free. */
+export const billableOrgRoles: readonly OrgRole[] = ["admin", "member"];
+
+/** Workspace-level roles (on top of the org role). */
+export const workspaceRoles = ["owner", "member"] as const;
+export const workspaceRoleSchema = z.enum(workspaceRoles);
+export type WorkspaceRole = z.infer<typeof workspaceRoleSchema>;
+
+/** open = everyone in the org can view; private = only workspace members (and org admins). */
+export const workspaceVisibilities = ["open", "private"] as const;
+export const workspaceVisibilitySchema = z.enum(workspaceVisibilities);
+export type WorkspaceVisibility = z.infer<typeof workspaceVisibilitySchema>;
+
+// ---- Plans ---------------------------------------------------------------
 
 export const plans = ["free", "starter", "team", "business"] as const;
 export const planSchema = z.enum(plans);
@@ -23,49 +37,122 @@ export const planLimits: Record<
   business: { members: 150, activeProjects: null, automationRuns: 50_000 },
 };
 
-// ---- Workspaces ----------------------------------------------------------
+// ---- Email domains -------------------------------------------------------
 
-export const createWorkspaceInput = z.object({
-  name: z.string().trim().min(1).max(80),
-});
-export type CreateWorkspaceInput = z.infer<typeof createWorkspaceInput>;
+/** Consumer email providers. These can never be claimed as an organization's domain. */
+export const personalEmailDomains = new Set([
+  "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+  "yahoo.com", "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com", "proton.me",
+  "protonmail.com", "gmx.com", "gmx.net", "mail.com", "zoho.com", "yandex.com", "hey.com",
+  "fastmail.com", "tutanota.com", "qq.com", "163.com",
+]);
 
-export const workspaceDto = z.object({
+export function emailDomain(email: string): string {
+  return email.slice(email.lastIndexOf("@") + 1).toLowerCase();
+}
+
+const domainRegex = /^(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+export const domainSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(domainRegex, "Enter a domain like acme.com")
+  .refine((d) => !personalEmailDomains.has(d), "Personal email domains can't be claimed");
+
+// ---- Organizations -------------------------------------------------------
+
+export const createOrgInput = z.object({ name: z.string().trim().min(1).max(80) });
+
+export const orgDto = z.object({
   id: z.string(),
   name: z.string(),
   slug: z.string(),
   plan: planSchema,
-  role: roleSchema,
-  createdAt: z.string(),
+  role: orgRoleSchema,
 });
-export type WorkspaceDto = z.infer<typeof workspaceDto>;
+export type OrgDto = z.infer<typeof orgDto>;
 
-export const memberDto = z.object({
-  userId: z.string(),
-  name: z.string(),
-  email: z.string(),
-  role: roleSchema,
-});
-export type MemberDto = z.infer<typeof memberDto>;
+export type OrgMemberDto = { userId: string; name: string; email: string; role: OrgRole };
 
-// ---- Invites -------------------------------------------------------------
+export const updateMemberInput = z.object({ role: orgRoleSchema });
+
+export type DomainDto = {
+  id: string;
+  domain: string;
+  verified: boolean;
+  /** TXT record to add at the domain root to prove ownership. */
+  txtRecord: string;
+};
+export const addDomainInput = z.object({ domain: domainSchema });
+
+// ---- Invites & join requests --------------------------------------------
 
 export const createInviteInput = z.object({
   email: z.string().trim().toLowerCase().email(),
-  role: roleSchema.exclude(["owner"]).default("member"),
+  role: orgRoleSchema.default("member"),
 });
-export type CreateInviteInput = z.infer<typeof createInviteInput>;
+export type CreateInviteInput = z.input<typeof createInviteInput>;
 
-export const inviteDto = z.object({
-  id: z.string(),
-  email: z.string(),
-  role: roleSchema,
-  token: z.string(),
-  expiresAt: z.string(),
+export type InviteDto = { id: string; email: string; role: OrgRole; token: string; expiresAt: string };
+
+export type JoinRequestDto = {
+  id: string;
+  userId: string;
+  name: string;
+  email: string;
+  status: "pending" | "approved" | "rejected";
+  createdAt: string;
+};
+export const approveJoinInput = z.object({ role: orgRoleSchema.default("viewer") });
+
+// ---- Workspaces ----------------------------------------------------------
+
+export const createWorkspaceInput = z.object({
+  name: z.string().trim().min(1).max(80),
+  visibility: workspaceVisibilitySchema.default("open"),
 });
-export type InviteDto = z.infer<typeof inviteDto>;
+export type CreateWorkspaceInput = z.input<typeof createWorkspaceInput>;
 
-// ---- Projects & tasks (used from week 2) ---------------------------------
+export type WorkspaceDto = {
+  id: string;
+  name: string;
+  visibility: WorkspaceVisibility;
+  /** The caller's workspace role, if they are an explicit member. */
+  myRole: WorkspaceRole | null;
+  canEdit: boolean;
+  canManage: boolean;
+};
+
+export const addWorkspaceMemberInput = z.object({
+  userId: z.string().min(1),
+  role: workspaceRoleSchema.default("member"),
+});
+
+// ---- Me ------------------------------------------------------------------
+
+export type MeDto = {
+  user: { id: string; name: string; email: string; emailVerified: boolean };
+  org: OrgDto | null;
+  /** Set when the user signed up with a company domain that already has an org. */
+  joinableOrg: { id: string; name: string } | null;
+  pendingJoinRequest: { orgName: string; status: "pending" | "rejected" } | null;
+  deactivated: boolean;
+};
+
+// ---- Audit ---------------------------------------------------------------
+
+export type AuditDto = {
+  id: string;
+  action: string;
+  actorUserId: string | null;
+  actorEmail: string | null;
+  ipAddress: string | null;
+  target: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+};
+
+// ---- Projects & tasks ----------------------------------------------------
 
 export const createProjectInput = z.object({
   name: z.string().trim().min(1).max(120),

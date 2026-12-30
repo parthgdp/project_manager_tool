@@ -161,3 +161,4 @@ claude/
 .env.local
 .DS_Store
 apps/api/.pglite
+apps/api/.pglite-old

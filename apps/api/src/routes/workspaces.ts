@@ -1,185 +1,181 @@
-import { and, count, eq, gt, inArray, isNull, ne } from "drizzle-orm";
+import { and, count, eq, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import {
-  billableRoles,
-  createInviteInput,
+  addWorkspaceMemberInput,
   createProjectInput,
   createWorkspaceInput,
   planLimits,
-  type InviteDto,
-  type MemberDto,
   type WorkspaceDto,
+  type WorkspaceRole,
 } from "@crewline/shared";
 import type { Db } from "../db/client.js";
-import { invites, memberships, projects, user, workspaces } from "../db/schema.js";
-import { HttpError, forbidden, notFound, parse } from "../lib/errors.js";
-import { slugify } from "../lib/slug.js";
-import { requireMember } from "../lib/tenancy.js";
-
-const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+import { orgMembers, organizations, projects, user, workspaceMembers, workspaces } from "../db/schema.js";
+import { audit } from "../db/system.js";
+import { withOrg, type Tx } from "../db/tenant.js";
+import { clientIp, deniedNotFound, requireOrg, type OrgCtx } from "../lib/access.js";
+import { HttpError, forbidden, parse } from "../lib/errors.js";
 
 type WsParams = { workspaceId: string };
+
+/**
+ * Workspace permissions (on top of org isolation, which RLS enforces):
+ * - view:   org admin, any org user if the workspace is open, or an explicit workspace member
+ * - edit:   can view and org role is admin/member (viewers are read-only)
+ * - manage: org admin or workspace owner (membership, visibility)
+ */
+function access(ctx: OrgCtx, ws: typeof workspaces.$inferSelect, myRole: WorkspaceRole | null) {
+  const canView = ctx.role === "admin" || ws.visibility === "open" || myRole !== null;
+  return {
+    canView,
+    canEdit: canView && ctx.role !== "viewer",
+    canManage: ctx.role === "admin" || myRole === "owner",
+  };
+}
+
+async function loadWorkspace(tx: Tx, ctx: OrgCtx, workspaceId: string) {
+  const [row] = await tx
+    .select({ ws: workspaces, myRole: workspaceMembers.role })
+    .from(workspaces)
+    .leftJoin(
+      workspaceMembers,
+      and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, ctx.userId)),
+    )
+    .where(eq(workspaces.id, workspaceId))
+    .limit(1);
+  if (!row) return null;
+  const a = access(ctx, row.ws, row.myRole);
+  return a.canView ? { ...row, ...a } : null;
+}
+
+const toDto = (ws: typeof workspaces.$inferSelect, myRole: WorkspaceRole | null, a: ReturnType<typeof access>): WorkspaceDto => ({
+  id: ws.id, name: ws.name, visibility: ws.visibility, myRole, canEdit: a.canEdit, canManage: a.canManage,
+});
 
 export async function workspaceRoutes(app: FastifyInstance, opts: { db: Db }) {
   const { db } = opts;
 
-  app.get("/api/me", async (req) => {
-    const rows = await db
-      .select({ ws: workspaces, role: memberships.role })
-      .from(memberships)
-      .innerJoin(workspaces, eq(workspaces.id, memberships.workspaceId))
-      .where(eq(memberships.userId, req.user.id))
-      .orderBy(workspaces.createdAt);
-    const list: WorkspaceDto[] = rows.map(({ ws, role }) => toWorkspaceDto(ws, role));
-    return { user: req.user, workspaces: list };
+  app.get("/api/workspaces", async (req): Promise<WorkspaceDto[]> => {
+    const ctx = requireOrg(req);
+    const rows = await withOrg(db, ctx, (tx) =>
+      tx
+        .select({ ws: workspaces, myRole: workspaceMembers.role })
+        .from(workspaces)
+        .leftJoin(
+          workspaceMembers,
+          and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, ctx.userId)),
+        )
+        .orderBy(workspaces.createdAt),
+    );
+    return rows
+      .map(({ ws, myRole }) => ({ ws, myRole, a: access(ctx, ws, myRole) }))
+      .filter(({ a }) => a.canView)
+      .map(({ ws, myRole, a }) => toDto(ws, myRole, a));
   });
 
   app.post("/api/workspaces", async (req, reply) => {
+    const ctx = requireOrg(req, ["admin", "member"]);
     const input = parse(createWorkspaceInput, req.body);
-    const ws = await db.transaction(async (tx) => {
+    const ws = await withOrg(db, ctx, async (tx) => {
       const [created] = await tx
         .insert(workspaces)
-        .values({ name: input.name, slug: slugify(input.name) })
+        .values({ organizationId: ctx.orgId, name: input.name, visibility: input.visibility, createdBy: ctx.userId })
         .returning();
-      await tx.insert(memberships).values({ workspaceId: created!.id, userId: req.user.id, role: "owner" });
+      await tx
+        .insert(workspaceMembers)
+        .values({ organizationId: ctx.orgId, workspaceId: created!.id, userId: ctx.userId, role: "owner" });
       return created!;
     });
+    await audit(db, { orgId: ctx.orgId, actorUserId: ctx.userId, action: "workspace.created", target: ws.id, ipAddress: clientIp(req) });
     reply.code(201);
-    return toWorkspaceDto(ws, "owner");
+    return toDto(ws, "owner", access(ctx, ws, "owner"));
+  });
+
+  app.get<{ Params: WsParams }>("/api/workspaces/:workspaceId", async (req) => {
+    const ctx = requireOrg(req);
+    const w = await withOrg(db, ctx, (tx) => loadWorkspace(tx, ctx, req.params.workspaceId));
+    if (!w) throw await deniedNotFound(db, req, ctx, "workspace", req.params.workspaceId);
+    return toDto(w.ws, w.myRole, w);
   });
 
   app.get<{ Params: WsParams }>("/api/workspaces/:workspaceId/members", async (req) => {
-    await requireMember(db, req.params.workspaceId, req.user.id);
-    const rows = await db
-      .select({ userId: user.id, name: user.name, email: user.email, role: memberships.role })
-      .from(memberships)
-      .innerJoin(user, eq(user.id, memberships.userId))
-      .where(eq(memberships.workspaceId, req.params.workspaceId))
-      .orderBy(memberships.createdAt);
-    return rows satisfies MemberDto[];
-  });
-
-  app.post<{ Params: WsParams }>("/api/workspaces/:workspaceId/invites", async (req, reply) => {
-    const ctx = await requireMember(db, req.params.workspaceId, req.user.id, ["owner", "admin"]);
-    const input = parse(createInviteInput, req.body);
-    if (input.role === "admin" && ctx.role !== "owner") throw forbidden("Only owners can invite admins");
-
-    if (billableRoles.includes(input.role)) {
-      const used = await billableSeatsUsed(db, ctx.workspaceId, input.email);
-      if (used >= planLimits[ctx.plan].members) {
-        throw new HttpError(
-          402,
-          `Your ${ctx.plan} plan includes ${planLimits[ctx.plan].members} members. Upgrade, or invite them as a free guest.`,
-          "plan_limit",
-        );
-      }
-    }
-
-    const alreadyMember = await db
-      .select({ id: user.id })
-      .from(memberships)
-      .innerJoin(user, eq(user.id, memberships.userId))
-      .where(and(eq(memberships.workspaceId, ctx.workspaceId), eq(user.email, input.email)))
-      .limit(1);
-    if (alreadyMember.length) throw new HttpError(409, "That person is already a member", "conflict");
-
-    const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
-    const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
-    const [inv] = await db
-      .insert(invites)
-      .values({ workspaceId: ctx.workspaceId, email: input.email, role: input.role, token, invitedBy: req.user.id, expiresAt })
-      .onConflictDoUpdate({
-        target: [invites.workspaceId, invites.email],
-        set: { role: input.role, token, expiresAt, acceptedAt: null, invitedBy: req.user.id },
-      })
-      .returning();
-
-    // TODO(week 5): send the invite email through the job queue + Resend.
-    req.log.info({ email: inv!.email, token }, "invite created");
-    reply.code(201);
-    return {
-      id: inv!.id,
-      email: inv!.email,
-      role: inv!.role,
-      token: inv!.token,
-      expiresAt: inv!.expiresAt.toISOString(),
-    } satisfies InviteDto;
-  });
-
-  app.post<{ Params: { token: string } }>("/api/invites/:token/accept", async (req) => {
-    const [inv] = await db
-      .select()
-      .from(invites)
-      .where(and(eq(invites.token, req.params.token), isNull(invites.acceptedAt), gt(invites.expiresAt, new Date())))
-      .limit(1);
-    if (!inv) throw notFound("Invite not found or expired");
-    if (inv.email !== req.user.email.toLowerCase()) {
-      throw forbidden(`This invite was sent to ${inv.email}. Sign in with that email to accept it.`);
-    }
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(memberships)
-        .values({ workspaceId: inv.workspaceId, userId: req.user.id, role: inv.role })
-        .onConflictDoNothing();
-      await tx.update(invites).set({ acceptedAt: new Date() }).where(eq(invites.id, inv.id));
+    const ctx = requireOrg(req);
+    const result = await withOrg(db, ctx, async (tx) => {
+      if (!(await loadWorkspace(tx, ctx, req.params.workspaceId))) return null;
+      return tx
+        .select({ userId: user.id, name: user.name, email: user.email, role: workspaceMembers.role })
+        .from(workspaceMembers)
+        .innerJoin(user, eq(user.id, workspaceMembers.userId))
+        .where(eq(workspaceMembers.workspaceId, req.params.workspaceId));
     });
-    return { workspaceId: inv.workspaceId };
+    if (!result) throw await deniedNotFound(db, req, ctx, "workspace", req.params.workspaceId);
+    return result;
   });
 
-  // ---- Projects (minimal; full CRUD lands in week 2) ----------------------
+  app.post<{ Params: WsParams }>("/api/workspaces/:workspaceId/members", async (req, reply) => {
+    const ctx = requireOrg(req);
+    const input = parse(addWorkspaceMemberInput, req.body);
+    const outcome = await withOrg(db, ctx, async (tx) => {
+      const w = await loadWorkspace(tx, ctx, req.params.workspaceId);
+      if (!w) return "not_found" as const;
+      if (!w.canManage) throw forbidden("Only the workspace owner or an org admin can add members");
+      // Only people already in this org can be added (RLS hides everyone else).
+      const [target] = await tx.select().from(orgMembers).where(eq(orgMembers.userId, input.userId)).limit(1);
+      if (!target) return "no_user" as const;
+      await tx
+        .insert(workspaceMembers)
+        .values({ organizationId: ctx.orgId, workspaceId: w.ws.id, userId: input.userId, role: input.role })
+        .onConflictDoUpdate({ target: [workspaceMembers.workspaceId, workspaceMembers.userId], set: { role: input.role } });
+      return "ok" as const;
+    });
+    if (outcome === "not_found") throw await deniedNotFound(db, req, ctx, "workspace", req.params.workspaceId);
+    if (outcome === "no_user") throw await deniedNotFound(db, req, ctx, "member", input.userId);
+    await audit(db, {
+      orgId: ctx.orgId, actorUserId: ctx.userId, action: "workspace.member_added",
+      target: `${req.params.workspaceId}:${input.userId}`, ipAddress: clientIp(req), metadata: { role: input.role },
+    });
+    reply.code(201);
+    return { userId: input.userId, role: input.role };
+  });
+
+  // ---- Projects ----------------------------------------------------------
 
   app.get<{ Params: WsParams }>("/api/workspaces/:workspaceId/projects", async (req) => {
-    const ctx = await requireMember(db, req.params.workspaceId, req.user.id);
-    return db
-      .select()
-      .from(projects)
-      .where(and(eq(projects.workspaceId, ctx.workspaceId), isNull(projects.archivedAt)))
-      .orderBy(projects.createdAt);
+    const ctx = requireOrg(req);
+    const result = await withOrg(db, ctx, async (tx) => {
+      if (!(await loadWorkspace(tx, ctx, req.params.workspaceId))) return null;
+      return tx
+        .select()
+        .from(projects)
+        .where(and(eq(projects.workspaceId, req.params.workspaceId), isNull(projects.archivedAt)))
+        .orderBy(projects.createdAt);
+    });
+    if (!result) throw await deniedNotFound(db, req, ctx, "workspace", req.params.workspaceId);
+    return result;
   });
 
   app.post<{ Params: WsParams }>("/api/workspaces/:workspaceId/projects", async (req, reply) => {
-    const ctx = await requireMember(db, req.params.workspaceId, req.user.id, ["owner", "admin", "member"]);
+    const ctx = requireOrg(req);
     const input = parse(createProjectInput, req.body);
-    const cap = planLimits[ctx.plan].activeProjects;
-    if (cap !== null) {
-      const [row] = await db
-        .select({ n: count() })
-        .from(projects)
-        .where(and(eq(projects.workspaceId, ctx.workspaceId), isNull(projects.archivedAt)));
-      if ((row?.n ?? 0) >= cap) {
-        throw new HttpError(402, `The ${ctx.plan} plan includes ${cap} active projects. Upgrade or archive one.`, "plan_limit");
+    const created = await withOrg(db, ctx, async (tx) => {
+      const w = await loadWorkspace(tx, ctx, req.params.workspaceId);
+      if (!w) return null;
+      if (!w.canEdit) throw forbidden("Viewers can't create projects");
+      const [org] = await tx.select({ plan: organizations.plan }).from(organizations);
+      const cap = planLimits[org!.plan].activeProjects;
+      if (cap !== null) {
+        const [row] = await tx.select({ n: count() }).from(projects).where(isNull(projects.archivedAt));
+        if ((row?.n ?? 0) >= cap) {
+          throw new HttpError(402, `The ${org!.plan} plan includes ${cap} active projects. Upgrade or archive one.`, "plan_limit");
+        }
       }
-    }
-    const [created] = await db
-      .insert(projects)
-      .values({ workspaceId: ctx.workspaceId, name: input.name, description: input.description, createdBy: req.user.id })
-      .returning();
+      const [p] = await tx
+        .insert(projects)
+        .values({ organizationId: ctx.orgId, workspaceId: w.ws.id, name: input.name, description: input.description, createdBy: ctx.userId })
+        .returning();
+      return p!;
+    });
+    if (!created) throw await deniedNotFound(db, req, ctx, "workspace", req.params.workspaceId);
     reply.code(201);
     return created;
   });
-}
-
-async function billableSeatsUsed(db: Db, workspaceId: string, excludeInviteEmail: string): Promise<number> {
-  const [members] = await db
-    .select({ n: count() })
-    .from(memberships)
-    .where(and(eq(memberships.workspaceId, workspaceId), inArray(memberships.role, [...billableRoles])));
-  // Pending billable invites reserve a seat so a full plan can't be exceeded by inviting fast.
-  const [pending] = await db
-    .select({ n: count() })
-    .from(invites)
-    .where(
-      and(
-        eq(invites.workspaceId, workspaceId),
-        isNull(invites.acceptedAt),
-        gt(invites.expiresAt, new Date()),
-        inArray(invites.role, [...billableRoles]),
-        ne(invites.email, excludeInviteEmail),
-      ),
-    );
-  return (members?.n ?? 0) + (pending?.n ?? 0);
-}
-
-function toWorkspaceDto(ws: typeof workspaces.$inferSelect, role: WorkspaceDto["role"]): WorkspaceDto {
-  return { id: ws.id, name: ws.name, slug: ws.slug, plan: ws.plan, role, createdAt: ws.createdAt.toISOString() };
 }

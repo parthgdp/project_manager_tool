@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import type { OrgRole } from "@crewline/shared";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -6,7 +7,12 @@ import { fromNodeHeaders } from "better-auth/node";
 import { createAuth, type Auth } from "./auth.js";
 import type { Env } from "./config.js";
 import { openDb, type Db } from "./db/client.js";
+import { loadBinding } from "./db/system.js";
+import { dnsTxtResolver, type TxtResolver } from "./lib/domains.js";
 import { HttpError } from "./lib/errors.js";
+import { consoleMailer, type Mailer } from "./lib/mailer.js";
+import { onboardingRoutes } from "./routes/onboarding.js";
+import { orgRoutes } from "./routes/org.js";
 import { workspaceRoutes } from "./routes/workspaces.js";
 
 export type SessionUser = Auth["$Infer"]["Session"]["user"];
@@ -14,12 +20,16 @@ export type SessionUser = Auth["$Infer"]["Session"]["user"];
 declare module "fastify" {
   interface FastifyRequest {
     user: SessionUser;
+    /** The org this session is bound to (REQ-TEN-03). role is null if the user was removed. */
+    binding: { orgId: string | null; role: OrgRole | null };
   }
 }
 
-export async function buildApp(env: Env): Promise<{ app: FastifyInstance; db: Db }> {
+export type AppDeps = { mailer?: Mailer; resolveTxt?: TxtResolver };
+
+export async function buildApp(env: Env, deps: AppDeps = {}): Promise<{ app: FastifyInstance; db: Db }> {
   const { db, close } = await openDb(env);
-  const auth = createAuth(db, env);
+  const auth = createAuth(db, env, deps.mailer ?? consoleMailer);
 
   const app = Fastify({
     logger: env.NODE_ENV === "test" ? false : { level: env.NODE_ENV === "production" ? "info" : "debug" },
@@ -65,11 +75,19 @@ export async function buildApp(env: Env): Promise<{ app: FastifyInstance; db: Db
   // Everything else under /api requires a signed-in user.
   await app.register(async (scope) => {
     scope.decorateRequest("user", null as unknown as SessionUser);
+    scope.decorateRequest("binding", null as unknown as { orgId: string | null; role: OrgRole | null });
     scope.addHook("preHandler", async (req, reply) => {
       const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
       if (!session) return reply.code(401).send({ error: "Sign in required", code: "unauthenticated" });
+      if (!session.user.emailVerified) {
+        return reply.code(403).send({ error: "Verify your email first", code: "email_unverified" });
+      }
       req.user = session.user;
+      const b = await loadBinding(db, session.user.id);
+      req.binding = { orgId: b?.orgId ?? null, role: b?.role ?? null };
     });
+    await scope.register(onboardingRoutes, { db });
+    await scope.register(orgRoutes, { db, env, resolveTxt: deps.resolveTxt ?? dnsTxtResolver });
     await scope.register(workspaceRoutes, { db });
   });
 
