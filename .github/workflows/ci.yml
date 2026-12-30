@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -14,5 +15,36 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - name: Tests (embedded PGlite)
+        run: npm test
       - run: npm run build
+
+  # Same test suite against a real Postgres, connecting as a NON-superuser that can
+  # create roles and databases, the way Neon's owner role works. RLS behaves differently
+  # for superusers, so this is the run that matches production.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Create Neon-like role
+        run: >-
+          psql "postgres://postgres:postgres@localhost:5432/postgres" -c
+          "create role neon_owner login password 'ownerpw' createrole createdb nosuperuser nobypassrls"
+      - name: Tests (real Postgres)
+        run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://neon_owner:ownerpw@localhost:5432/postgres

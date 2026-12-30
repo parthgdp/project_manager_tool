@@ -5,16 +5,21 @@ Simple project management for 10–150-person companies, with one flat price per
 ## Layout
 - `packages/shared`: zod schemas, roles, plan limits (used by API and web)
 - `apps/api`: Fastify 5 + Drizzle + Better Auth + Postgres row-level security
-- `apps/web`: Vite + React + TanStack Query + Tailwind
+- `apps/web`: the product. Vite + React + TanStack Query + Tailwind
+- `apps/site`: public landing page with the cost calculator and waitlist (Vite + React + Tailwind)
+- `docs/DEPLOY.md`: hosting on Neon + Fly.io + Cloudflare Pages
 
 ## Run locally
 ```sh
 npm install
 cp apps/api/.env.example apps/api/.env   # then set BETTER_AUTH_SECRET (and DOMAIN_VERIFY_MODE=auto for local dev)
-npm run dev                              # open http://localhost:5173 (the API runs on :3001)
+npm run dev                              # app: http://localhost:5173 · landing page: http://localhost:5174 · API: :3001
 ```
 - **Signing up:** emails aren't sent yet. The verification link (and any invite email) is printed in the terminal running `npm run dev`. Open it to finish signing up.
 - **Database:** with no `DATABASE_URL`, an embedded Postgres (PGlite) stores data in `apps/api/.pglite`. Delete that folder to start fresh. Migrations run on startup.
+
+- **Waitlist:** signups from the landing page go to the `waitlist` table. People listed in `PLATFORM_ADMIN_EMAILS` can download them, signed in, at `/api/platform/waitlist.csv`.
+- **Product name:** "Crewline" is a working name, set once in `packages/shared/src/brand.ts` (plus the page titles in each `index.html`).
 
 ## How tenancy works
 - Every user belongs to exactly one **organization** (their company). There are no external guests.
@@ -26,6 +31,6 @@ npm run dev                              # open http://localhost:5173 (the API r
 - `apps/api/test/isolation.test.ts` attacks another org's data through every endpoint and directly against the database.
 
 ## Common tasks
-- `npm test`: API tests (in-memory database)
+- `npm test`: API tests (in-memory database). Set `TEST_DATABASE_URL` to run them against a real Postgres; CI does both.
 - `npm run typecheck` / `npm run build`
 - `npm run db:generate`: create a migration after editing `apps/api/src/db/schema.ts`. Never edit a migration that has already run; add a new one.

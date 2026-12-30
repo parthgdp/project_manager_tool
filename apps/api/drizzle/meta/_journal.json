@@ -22,6 +22,13 @@
       "when": 1798656318348,
       "tag": "0002_rls_fixups",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798662203982,
+      "tag": "0003_waitlist",
+      "breakpoints": true
     }
   ]
 }

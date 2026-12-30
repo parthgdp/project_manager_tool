@@ -17,6 +17,7 @@ import {
   organizations,
   session,
   user,
+  waitlist,
 } from "./schema.js";
 
 /** The org binding for a signed-in user: their org (if any) and role (if still active). */
@@ -110,4 +111,14 @@ export async function bindUserToOrg(db: Db, userId: string, orgId: string, role:
     if (!updated.length) throw new HttpError(409, "That person already belongs to an organization", "conflict");
     await tx.insert(orgMembers).values({ organizationId: orgId, userId, role });
   });
+}
+
+// ---- Waitlist (platform-owned, no org) -------------------------------------
+
+export async function addToWaitlist(db: Db, row: typeof waitlist.$inferInsert) {
+  await db.insert(waitlist).values(row).onConflictDoNothing({ target: waitlist.email });
+}
+
+export async function listWaitlist(db: Db) {
+  return db.select().from(waitlist).orderBy(waitlist.createdAt);
 }

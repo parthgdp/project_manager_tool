@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { OrgRole } from "@crewline/shared";
 import cors from "@fastify/cors";
@@ -12,6 +13,7 @@ import { dnsTxtResolver, type TxtResolver } from "./lib/domains.js";
 import { HttpError } from "./lib/errors.js";
 import { consoleMailer, type Mailer } from "./lib/mailer.js";
 import { onboardingRoutes } from "./routes/onboarding.js";
+import { platformRoutes, publicRoutes, turnstileVerifier, type TurnstileVerifier } from "./routes/public.js";
 import { orgRoutes } from "./routes/org.js";
 import { workspaceRoutes } from "./routes/workspaces.js";
 
@@ -25,7 +27,7 @@ declare module "fastify" {
   }
 }
 
-export type AppDeps = { mailer?: Mailer; resolveTxt?: TxtResolver };
+export type AppDeps = { mailer?: Mailer; resolveTxt?: TxtResolver; verifyTurnstile?: TurnstileVerifier };
 
 export async function buildApp(env: Env, deps: AppDeps = {}): Promise<{ app: FastifyInstance; db: Db }> {
   const { db, close } = await openDb(env);
@@ -33,8 +35,23 @@ export async function buildApp(env: Env, deps: AppDeps = {}): Promise<{ app: Fas
 
   const app = Fastify({
     logger: env.NODE_ENV === "test" ? false : { level: env.NODE_ENV === "production" ? "info" : "debug" },
+    // Behind Fly + Cloudflare, req.ip comes from X-Forwarded-For (set by our Pages proxy).
+    trustProxy: env.TRUST_PROXY,
   });
   app.addHook("onClose", close);
+
+  // In production the API is only reachable through our Cloudflare proxy, which adds this header.
+  // Without it, anyone could call the API directly and forge X-Forwarded-For (audit-log IPs).
+  if (env.PROXY_SECRET) {
+    const expected = Buffer.from(env.PROXY_SECRET);
+    app.addHook("onRequest", async (req, reply) => {
+      if (req.url === "/api/health") return;
+      const got = Buffer.from(String(req.headers["x-proxy-secret"] ?? ""));
+      if (got.length !== expected.length || !timingSafeEqual(got, expected)) {
+        return reply.code(403).send({ error: "Forbidden" });
+      }
+    });
+  }
 
   await app.register(helmet);
   await app.register(cors, { origin: env.WEB_URL, credentials: true });
@@ -51,6 +68,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}): Promise<{ app: Fas
   });
 
   app.get("/api/health", async () => ({ ok: true }));
+  await app.register(publicRoutes, { db, verifyTurnstile: deps.verifyTurnstile ?? turnstileVerifier(env.TURNSTILE_SECRET_KEY) });
 
   // Better Auth handles everything under /api/auth/* (sign-up, sign-in, sessions).
   app.route({
@@ -89,6 +107,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}): Promise<{ app: Fas
     await scope.register(onboardingRoutes, { db });
     await scope.register(orgRoutes, { db, env, resolveTxt: deps.resolveTxt ?? dnsTxtResolver });
     await scope.register(workspaceRoutes, { db });
+    await scope.register(platformRoutes, { db, env });
   });
 
   return { app, db };

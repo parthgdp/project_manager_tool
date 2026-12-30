@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from "@crewline/shared";
 import { useState, type FormEvent } from "react";
 import { authClient } from "../lib/auth";
 
@@ -51,7 +52,7 @@ export default function AuthPage() {
   return (
     <div className="flex min-h-screen items-center justify-center px-4">
       <div className="w-full max-w-sm">
-        <h1 className="mb-1 text-2xl font-semibold">Crewline</h1>
+        <h1 className="mb-1 text-2xl font-semibold">{PRODUCT_NAME}</h1>
         <p className="mb-6 text-sm text-slate-500">Project management for your whole company, one flat price.</p>
         <form onSubmit={submit} className="card space-y-3">
           {mode === "signup" && (

@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from "@crewline/shared";
 import { useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { MeDto } from "@crewline/shared";
@@ -31,7 +32,7 @@ export default function Onboarding({ me }: { me: MeDto }) {
     return (
       <Centered>
         <h1 className="text-lg font-semibold">Join {me.joinableOrg.name}</h1>
-        <p>{me.joinableOrg.name} uses Crewline for your email domain. Ask an admin to let you in.</p>
+        <p>{me.joinableOrg.name} uses {PRODUCT_NAME} for your email domain. Ask an admin to let you in.</p>
         {join.isError && <p className="text-red-600">{join.error.message}</p>}
         <button className="btn w-full" disabled={join.isPending} onClick={() => join.mutate()}>
           Request to join

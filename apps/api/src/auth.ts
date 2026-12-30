@@ -1,6 +1,7 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { createAuthMiddleware } from "better-auth/api";
+import { PRODUCT_NAME } from "@crewline/shared";
 import type { Env } from "./config.js";
 import type { Db } from "./db/client.js";
 import * as schema from "./db/schema.js";
@@ -34,7 +35,7 @@ export function createAuth(db: Db, env: Env, mailer: Mailer) {
       async sendVerificationEmail({ user, url }) {
         await mailer.send({
           to: user.email,
-          subject: "Verify your email for Crewline",
+          subject: `Verify your email for ${PRODUCT_NAME}`,
           text: `Hi ${user.name},\n\nConfirm your email address:\n${url}\n`,
         });
       },

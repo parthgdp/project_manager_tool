@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export * from "./brand.js";
+
 // ---- Roles ---------------------------------------------------------------
 // Every user belongs to exactly one organization. There is no external guest role.
 
@@ -163,3 +165,21 @@ export type CreateProjectInput = z.infer<typeof createProjectInput>;
 export const priorities = ["none", "low", "medium", "high", "urgent"] as const;
 export const prioritySchema = z.enum(priorities);
 export type Priority = z.infer<typeof prioritySchema>;
+
+export * from "./pricing.js";
+
+// ---- Waitlist (public landing page) ----------------------------------------
+
+export const companySizes = ["1-9", "10-49", "50-149", "150-499", "500+"] as const;
+
+export const waitlistInput = z.object({
+  email: z.string().trim().toLowerCase().email().max(254),
+  companySize: z.enum(companySizes).optional(),
+  currentTool: z.string().trim().max(60).optional(),
+  role: z.string().trim().max(80).optional(),
+  /** utm_source or referrer, for knowing which channel works. */
+  source: z.string().trim().max(120).optional(),
+  /** Cloudflare Turnstile token from the widget. */
+  turnstileToken: z.string().max(2048).optional(),
+});
+export type WaitlistInput = z.input<typeof waitlistInput>;

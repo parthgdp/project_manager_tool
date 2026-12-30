@@ -18,7 +18,16 @@ export async function openDb(env: Env): Promise<{ db: Db; close: () => Promise<v
     const pg = await import("pg");
     const pool = new pg.default.Pool({ connectionString: env.DATABASE_URL });
     const db = drizzle(pool, { schema });
-    await migrate(db, { migrationsFolder });
+    // Several API instances can start at once (deploys, scaling). Hold an advisory lock so
+    // only one of them applies migrations; the others wait, then find nothing to do.
+    const lock = await pool.connect();
+    try {
+      await lock.query("select pg_advisory_lock(hashtext('crewline:migrations'))");
+      await migrate(db, { migrationsFolder });
+    } finally {
+      await lock.query("select pg_advisory_unlock(hashtext('crewline:migrations'))").catch(() => {});
+      lock.release();
+    }
     return { db: db as unknown as Db, close: () => pool.end() };
   }
 

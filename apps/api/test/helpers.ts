@@ -1,23 +1,50 @@
 import type { FastifyInstance } from "fastify";
-import { buildApp } from "../src/app.js";
+import pg from "pg";
+import { buildApp, type AppDeps } from "../src/app.js";
 import { loadEnv } from "../src/config.js";
 import type { Db } from "../src/db/client.js";
 import { memoryMailer } from "../src/lib/mailer.js";
 
 export type TestApp = Awaited<ReturnType<typeof testApp>>;
 
-/** Fresh app + in-memory database. TXT records for domain checks come from `dns`. */
-export async function testApp() {
+/**
+ * Fresh app + fresh database. By default an in-memory PGlite; if TEST_DATABASE_URL is set
+ * (CI, or a local Postgres), a brand-new database is created on that server for this app,
+ * connecting as that URL's role (use a non-superuser to mirror Neon).
+ * TXT records for domain checks come from `dns`.
+ */
+export async function testApp(envOverrides: Record<string, string> = {}, deps: AppDeps = {}) {
+  const databaseUrl = process.env.TEST_DATABASE_URL ? await freshDatabase(process.env.TEST_DATABASE_URL) : undefined;
   const env = loadEnv({
     NODE_ENV: "test",
     PGLITE_DIR: "memory://",
     BETTER_AUTH_SECRET: "test-secret-test-secret-test-secret-1234",
     DOMAIN_VERIFY_MODE: "dns",
+    ...(databaseUrl ? { DATABASE_URL: databaseUrl } : {}),
+    ...envOverrides,
   });
   const mailer = memoryMailer();
   const dns = new Map<string, string[]>();
-  const { app, db } = await buildApp(env, { mailer, resolveTxt: async (d) => dns.get(d) ?? [] });
+  const { app, db } = await buildApp(env, { mailer, resolveTxt: async (d) => dns.get(d) ?? [], ...deps });
   return { app, db, mailer, dns };
+}
+
+async function freshDatabase(baseUrl: string): Promise<string> {
+  const name = `t_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+  const admin = new pg.Client({ connectionString: baseUrl });
+  await admin.connect();
+  try {
+    // app_user is server-wide; create it once up front so parallel test files don't race in 0001_rls.
+    await admin.query(
+      "do $$ begin create role app_user nologin; exception when duplicate_object or unique_violation then null; end $$",
+    );
+    await admin.query(`create database ${name}`);
+  } finally {
+    await admin.end();
+  }
+  const u = new URL(baseUrl);
+  u.pathname = `/${name}`;
+  return u.toString();
 }
 
 const cookieHeader = (setCookie: string | string[] | undefined) =>

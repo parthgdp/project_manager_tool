@@ -283,3 +283,18 @@ export const auditLogs = pgTable(
   },
   (t) => [index().on(t.organizationId, t.createdAt)],
 );
+
+// ---- Waitlist (pre-launch; platform-owned, not tenant data) ---------------
+// Deliberately has no organization_id: signups come from the public landing page before
+// any org exists. app_user has no grants on it; only system.ts (owner role) reads/writes it.
+
+export const waitlist = pgTable("waitlist", {
+  id: id(),
+  email: text("email").notNull().unique(),
+  companySize: text("company_size"),
+  currentTool: text("current_tool"),
+  role: text("role"),
+  source: text("source"),
+  ipAddress: text("ip_address"),
+  createdAt: createdAt(),
+});

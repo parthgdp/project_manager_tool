@@ -6,14 +6,15 @@
     "apps/*"
   ],
   "scripts": {
-    "dev": "concurrently -n api,web -c green,cyan \"npm run dev -w api\" \"npm run dev -w web\"",
+    "dev": "concurrently -n api,web,site -c green,cyan,magenta \"npm run dev -w api\" \"npm run dev -w web\" \"npm run dev -w site\"",
     "dev:api": "npm run dev -w api",
     "dev:web": "npm run dev -w web",
-    "build": "npm run build -w @crewline/shared && npm run build -w api && npm run build -w web",
+    "build": "npm run build -w @crewline/shared && npm run build -w api && npm run build -w web && npm run build -w site",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test -w api",
     "db:generate": "npm run db:generate -w api",
-    "postinstall": "npm run build -w @crewline/shared"
+    "postinstall": "npm run build -w @crewline/shared",
+    "dev:site": "npm run dev -w site"
   },
   "devDependencies": {
     "concurrently": "^10.1.0",
